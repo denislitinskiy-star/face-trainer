@@ -1,0 +1,777 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Проверка лица — тренировка</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%230b1220'/%3E%3Cellipse cx='16' cy='15' rx='7' ry='8.5' fill='none' stroke='%235eead4' stroke-width='2'/%3E%3Ccircle cx='16' cy='27' r='2' fill='%2360a5fa'/%3E%3C/svg%3E">
+<style>
+*,*::before,*::after{box-sizing:border-box}
+:root{--ink:#eef3fb; --muted:#93a3bd; --ok:#34d399; --warn:#fbbf24; --line:rgba(148,163,184,.18)}
+html,body{height:100%}
+body{
+  margin:0; min-height:100dvh; display:grid; place-items:center;
+  padding:18px 18px calc(18px + env(safe-area-inset-bottom));
+  color:var(--ink); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;
+  -webkit-font-smoothing:antialiased;
+  background:
+    radial-gradient(900px 620px at 50% -12%, #14253f 0%, transparent 62%),
+    radial-gradient(700px 500px at 100% 110%, #0d2f2c 0%, transparent 60%),
+    #070b13;
+}
+.app{width:min(100%,520px); display:flex; flex-direction:column; gap:14px}
+
+/* ---------- кадр ---------- */
+.frame{
+  position:relative; width:100%; aspect-ratio:4/3; max-height:60dvh;
+  border-radius:26px; overflow:hidden; background:#04070d;
+  border:1px solid var(--line);
+  box-shadow:0 40px 90px -50px #000, inset 0 1px 0 rgba(255,255,255,.04);
+  isolation:isolate;
+}
+.frame video{
+  position:absolute; inset:0; width:100%; height:100%; object-fit:cover;
+  transform:scaleX(-1); opacity:0; transition:opacity .5s ease;
+}
+.frame.is-live video{opacity:1}
+.frame .shot{
+  position:absolute; inset:0; width:100%; height:100%; object-fit:cover;
+  transform:scaleX(-1); display:none;
+}
+.frame.is-done .shot{display:block}
+
+.ring{position:absolute; inset:0; width:100%; height:100%; overflow:visible; z-index:2}
+.ring ellipse{
+  fill:none; stroke:rgba(190,205,228,.34); stroke-width:2; stroke-dasharray:8 10;
+  transition:stroke .3s ease, stroke-width .2s ease, filter .3s ease;
+}
+.ring.is-near ellipse{stroke:rgba(251,191,36,.8)}
+.ring.is-locked ellipse{
+  stroke:var(--ok); stroke-width:4; stroke-dasharray:none;
+  filter:drop-shadow(0 0 14px rgba(52,211,153,.55));
+}
+
+.flash{position:absolute; inset:0; z-index:5; background:#fff; opacity:0; pointer-events:none}
+.flash.is-on{animation:flash .34s ease-out}
+@keyframes flash{0%{opacity:0} 14%{opacity:.92} 100%{opacity:0}}
+
+/* три кадра: точки заполняются после каждого щелчка */
+.shots{position:absolute; z-index:4; top:12px; left:50%; transform:translateX(-50%); display:flex; gap:7px}
+.shots i{
+  width:7px; height:7px; border-radius:50%; background:rgba(255,255,255,.28);
+  transition:background .2s ease, box-shadow .2s ease;
+}
+.shots i.is-on{background:var(--ok); box-shadow:0 0 10px rgba(52,211,153,.85)}
+
+/* ---------- текст и кнопка ---------- */
+.status{
+  font-size:17px; font-weight:600; letter-spacing:-.01em; text-align:center;
+  min-height:24px; line-height:1.35; color:var(--ink); transition:color .25s;
+}
+.status.is-ok{color:#6ee7b7}
+.status.is-bad{color:#fda4af}
+
+.btn{
+  appearance:none; border:0; cursor:pointer; width:100%; padding:16px 20px;
+  border-radius:16px; font:inherit; font-size:16px; font-weight:650; color:#04141c;
+  background:linear-gradient(135deg,#5eead4,#38bdf8 55%,#60a5fa);
+  box-shadow:0 14px 34px -16px rgba(56,189,248,.9), inset 0 1px 0 rgba(255,255,255,.45);
+  transition:.16s ease;
+}
+.btn:hover{filter:brightness(1.06)}
+.btn:active{transform:translateY(1px)}
+.btn[disabled]{opacity:.5; pointer-events:none}
+.btn.is-hidden{visibility:hidden}
+
+.hint{font-size:12.5px; line-height:1.45; color:var(--muted); text-align:center; min-height:18px; margin:0}
+@media (prefers-reduced-motion:reduce){*{animation-duration:.001ms !important; transition-duration:.001ms !important}}
+</style>
+</head>
+<body>
+<main class="app">
+  <div class="frame" id="frame">
+    <video id="video" playsinline muted autoplay></video>
+    <canvas class="shot" id="shot" aria-hidden="true"></canvas>
+    <svg class="ring" id="ring" aria-hidden="true"><ellipse id="oval" cx="0" cy="0" rx="0" ry="0"/></svg>
+    <div class="flash" id="flash"></div>
+    <div class="shots" id="shots" aria-hidden="true"><i></i><i></i><i></i></div>
+  </div>
+  <p class="status" id="status">Нажмите «Начать»</p>
+  <button class="btn" id="main" type="button">Начать</button>
+  <p class="hint" id="hint">Лицо — в овал, глаза на уровне камеры</p>
+</main>
+
+<script>
+(() => {
+'use strict';
+
+/* =============================================================
+   Утилиты
+   ============================================================= */
+const $ = (s) => document.querySelector(s);
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const now = () => performance.now();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const dom = {
+  frame: $('#frame'), video: $('#video'), shot: $('#shot'),
+  ring: $('#ring'), oval: $('#oval'), flash: $('#flash'),
+  status: $('#status'), main: $('#main'), hint: $('#hint'),
+  shots: [...document.querySelectorAll('#shots i')],
+};
+
+/* =============================================================
+   Звук: писк на «навёлся» и щелчок затвора на «чих»
+   ============================================================= */
+const Sound = {
+  ctx: null,
+  init() {
+    if (!this.ctx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (Ctx) this.ctx = new Ctx();
+    }
+    if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
+    return this.ctx;
+  },
+  shutter() {
+    const c = this.init(); if (!c) return;
+    const dur = 0.16;
+    const buf = c.createBuffer(1, Math.floor(c.sampleRate * dur), c.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) {
+      const k = i / d.length;
+      d[i] = (Math.random() * 2 - 1) * Math.pow(1 - k, 13);
+    }
+    const t = c.currentTime;
+    const make = (offset, vol) => {
+      const s = c.createBufferSource(); s.buffer = buf;
+      const f = c.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = 900;
+      const g = c.createGain(); g.gain.value = vol;
+      s.connect(f).connect(g).connect(c.destination);
+      s.start(t + offset);
+    };
+    make(0, 0.5);      // «чик»
+    make(0.085, 0.3);  // «ик»
+  },
+};
+
+/* =============================================================
+   Анализ кадра: свет и «пятно кожи» (резервный движок, без сети)
+   ============================================================= */
+class Sampler {
+  constructor(video) {
+    this.video = video;
+    this.W = 160; this.H = 120;
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = this.W; this.canvas.height = this.H;
+    this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
+    this.GW = 40; this.GH = 30;
+    this.gray = new Float32Array(this.GW * this.GH);
+    this.prev = null;
+    this.data = null;
+  }
+  grab() {
+    if (!this.video.videoWidth) return null;
+    this.ctx.drawImage(this.video, 0, 0, this.W, this.H);
+    this.data = this.ctx.getImageData(0, 0, this.W, this.H).data;
+    return this.data;
+  }
+  measure() {
+    const d = this.data;
+    if (!d) return { mean: 0, blown: 0, motion: 0, gray: this.gray };
+    const W = this.W, H = this.H;
+    const cellW = W / this.GW, cellH = H / this.GH;
+    const gray = this.gray;
+    let sum = 0, blown = 0, n = 0;
+    for (let gy = 0; gy < this.GH; gy++) {
+      const y0 = Math.floor(gy * cellH), y1 = Math.floor((gy + 1) * cellH);
+      for (let gx = 0; gx < this.GW; gx++) {
+        const x0 = Math.floor(gx * cellW), x1 = Math.floor((gx + 1) * cellW);
+        let acc = 0, cnt = 0;
+        for (let y = y0; y < y1; y++) {
+          for (let x = x0; x < x1; x++) {
+            const i = (y * W + x) * 4;
+            const Y = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+            acc += Y; cnt++;
+            if (Y > 246) blown++;
+          }
+        }
+        gray[gy * this.GW + gx] = cnt ? acc / cnt : 0;
+        sum += acc; n += cnt;
+      }
+    }
+    const mean = n ? sum / n : 0;
+    let motion = 0;
+    if (this.prev) {
+      let acc = 0;
+      for (let i = 0; i < gray.length; i++) acc += Math.abs(gray[i] - this.prev[i]);
+      motion = acc / gray.length;
+    }
+    this.prev = Float32Array.from(gray);
+    return { mean, blown: n ? blown / n : 0, motion, gray, W, H };
+  }
+}
+
+function lightScore(mean, blown) {
+  let s;
+  if (mean < 30) s = 0.04;
+  else if (mean < 55) s = 0.04 + ((mean - 30) / 25) * 0.26;
+  else if (mean < 95) s = 0.30 + ((mean - 55) / 40) * 0.32;
+  else if (mean <= 190) s = 0.62 + Math.min(1, (mean - 95) / 95) * 0.38;
+  else if (mean <= 226) s = 1 - ((mean - 190) / 36) * 0.24;
+  else s = 0.46;
+  if (blown > 0.18) s = Math.min(s, 0.45);
+  return clamp(s, 0, 1);
+}
+
+/* =============================================================
+   Точный движок: face-api.js с CDN (даёт угол поворота головы)
+   ============================================================= */
+const CDN = [
+  {
+    js: 'https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js',
+    models: ['https://cdn.jsdelivr.net/gh/justadudewhohacks/face-api.js@master/weights/'],
+  },
+  {
+    js: 'https://unpkg.com/face-api.js@0.22.2/dist/face-api.min.js',
+    models: [
+      'https://raw.githubusercontent.com/justadudewhohacks/face-api.js/master/weights/',
+      'https://cdn.jsdelivr.net/gh/justadudewhohacks/face-api.js@master/weights/',
+    ],
+  },
+];
+
+function loadScript(url, ms) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    let done = false;
+    const timer = setTimeout(() => { if (!done) { done = true; s.remove(); reject(new Error('timeout')); } }, ms || 6000);
+    s.src = url; s.async = true;
+    s.onload = () => { if (!done) { done = true; clearTimeout(timer); resolve(); } };
+    s.onerror = () => { if (!done) { done = true; clearTimeout(timer); s.remove(); reject(new Error('load')); } };
+    document.head.appendChild(s);
+  });
+}
+
+async function loadFaceApi() {
+  if (window.faceapi && window.faceapi.nets) return true;
+  for (const src of CDN) {
+    try { await loadScript(src.js, 6000); } catch (e) { continue; }
+    if (!window.faceapi) continue;
+    for (const base of src.models) {
+      try {
+        await Promise.race([
+          Promise.all([
+            faceapi.nets.tinyFaceDetector.loadFromUri(base),
+            faceapi.nets.faceLandmark68Net.loadFromUri(base),
+          ]),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('models timeout')), 15000)),
+        ]);
+        return true;
+      } catch (e) { /* следующее зеркало */ }
+    }
+  }
+  return false;
+}
+
+class LandmarkEngine {
+  constructor(video) {
+    this.video = video;
+    this.name = 'landmarks';
+    this.sampler = new Sampler(video);
+    this.ready = false;
+    this.running = false;
+    this.metrics = null;
+    this.opts = null;
+  }
+  async init() {
+    const ok = await loadFaceApi();
+    if (!ok) throw new Error('face-api');
+    this.opts = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.35 });
+    this.ready = true; this.running = true;
+    this.loop();
+    return true;
+  }
+  start() { this.running = true; }
+  stop() { this.running = false; }
+  async loop() {
+    while (this.running) {
+      const t0 = now();
+      try { await this.detect(); } catch (e) { /* кадр пропущен */ }
+      await sleep(Math.max(30, 80 - (now() - t0)));
+    }
+  }
+  async detect() {
+    const v = this.video;
+    if (!v.videoWidth || v.readyState < 2) return;
+    this.sampler.grab();
+    const env = this.sampler.measure();
+
+    const det = await faceapi.detectSingleFace(v, this.opts).withFaceLandmarks();
+    if (!det) {
+      this.metrics = {
+        light: { mean: env.mean, blown: env.blown, score: lightScore(env.mean, env.blown) },
+        yaw: null,
+        face: { found: false, cx: 0.5, cy: 0.5, w: 0, h: 0 },
+        at: now(),
+      };
+      return;
+    }
+    const b = det.detection.box;
+    const W = v.videoWidth, H = v.videoHeight;
+    const P = det.landmarks.positions;
+    const nose = P[30], jawL = P[0], jawR = P[16];
+    const l = Math.max(1, nose.x - jawL.x);
+    const r = Math.max(1, jawR.x - nose.x);
+
+    this.metrics = {
+      light: { mean: env.mean, blown: env.blown, score: lightScore(env.mean, env.blown) },
+      yaw: (r - l) / (r + l),
+      face: {
+        found: true,
+        cx: (b.x + b.width / 2) / W,
+        cy: (b.y + b.height / 2) / H,
+        w: b.width / W,
+        h: b.height / H,
+      },
+      at: now(),
+    };
+  }
+  read(dt) {
+    if (!this.metrics) {
+      return { light: { mean: 0, score: 0 }, yaw: null, face: { found: false, cx: 0.5, cy: 0.5, w: 0, h: 0 }, dt };
+    }
+    this.metrics.dt = dt;
+    return this.metrics;
+  }
+}
+
+/** Резервный движок: тон кожи + яркость, работает офлайн */
+class HeuristicEngine {
+  constructor(video) {
+    this.video = video;
+    this.name = 'heuristic';
+    this.sampler = new Sampler(video);
+    this.W = 160; this.H = 120;
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = this.W; this.canvas.height = this.H;
+    this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
+    this.CW = 20; this.CH = 15; this.CELL = 8;
+    this.metrics = null;
+    this.running = false;
+  }
+  start() { this.running = true; this.loop(); }
+  stop() { this.running = false; }
+  async loop() {
+    while (this.running) {
+      try { this.detect(); } catch (e) { /* кадр пропущен */ }
+      await sleep(60);
+    }
+  }
+  detect() {
+    const v = this.video;
+    if (!v.videoWidth || v.readyState < 2) return;
+    this.ctx.drawImage(v, 0, 0, this.W, this.H);
+    const d = this.ctx.getImageData(0, 0, this.W, this.H).data;
+    const W = this.W, H = this.H, CW = this.CW, CH = this.CH;
+
+    const skin = new Uint16Array(CW * CH);
+    const total = new Uint16Array(CW * CH);
+
+    this.sampler.grab();
+    const env = this.sampler.measure();
+
+    for (let y = 0; y < H; y += 2) {
+      for (let x = 0; x < W; x += 2) {
+        const i = (y * W + x) * 4;
+        const r = d[i], g = d[i + 1], b = d[i + 2];
+        const Y = 0.299 * r + 0.587 * g + 0.114 * b;
+        const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+        const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+        const isSkin = cb >= 76 && cb <= 136 && cr >= 132 && cr <= 182 && Y > 40;
+        const ci = ((y / this.CELL) | 0) * CW + ((x / this.CELL) | 0);
+        total[ci]++;
+        if (isSkin) skin[ci]++;
+      }
+    }
+
+    const okCell = new Uint8Array(CW * CH);
+    for (let i = 0; i < okCell.length; i++) {
+      if (total[i] >= 4 && skin[i] / total[i] > 0.5) okCell[i] = 1;
+    }
+
+    const seen = new Uint8Array(CW * CH);
+    let best = null;
+    const stack = [];
+    for (let i = 0; i < okCell.length; i++) {
+      if (!okCell[i] || seen[i]) continue;
+      stack.length = 0; stack.push(i); seen[i] = 1;
+      let minX = CW, maxX = -1, minY = CH, maxY = -1, count = 0;
+      while (stack.length) {
+        const c = stack.pop();
+        const cx = c % CW, cy = (c / CW) | 0;
+        count++;
+        if (cx < minX) minX = cx; if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy; if (cy > maxY) maxY = cy;
+        const nb = [[cx - 1, cy], [cx + 1, cy], [cx, cy - 1], [cx, cy + 1]];
+        for (const [nx, ny] of nb) {
+          if (nx < 0 || ny < 0 || nx >= CW || ny >= CH) continue;
+          const ni = ny * CW + nx;
+          if (okCell[ni] && !seen[ni]) { seen[ni] = 1; stack.push(ni); }
+        }
+      }
+      if (count < 5) continue;
+      const bw = maxX - minX + 1, bh = maxY - minY + 1;
+      const ar = bw / bh;
+      if (ar < 0.28 || ar > 2.6) continue;   // лицо с шеей бывает вытянутым
+      const centrality = 1 - Math.min(1, Math.hypot(
+        ((minX + maxX) / 2) / CW - 0.5, ((minY + maxY) / 2) / CH - 0.42) * 1.4);
+      const score = count * (0.55 + 0.45 * Math.max(0, centrality));
+      if (!best || score > best.score) {
+        best = { minX, maxX, minY, maxY, count, score,
+          cx: (minX + maxX + 1) / 2 / CW, cy: (minY + maxY + 1) / 2 / CH,
+          w: bw / CW, h: bh / CH };
+      }
+    }
+
+    let face = { found: false, cx: 0.5, cy: 0.5, w: 0, h: 0 };
+    // пятно во весь кадр — это фон (стена в тон кожи), а не лицо
+    if (best && best.w > 0.85 && best.h > 0.85) best = null;
+    if (best) {
+      const x0 = Math.floor(best.minX * this.CELL), x1 = Math.ceil((best.maxX + 1) * this.CELL);
+      const y0 = Math.floor(best.minY * this.CELL), y1 = Math.ceil((best.maxY + 1) * this.CELL);
+      let s = 0, s2 = 0, cnt = 0;
+      for (let y = y0; y < y1; y += 2) {
+        for (let x = x0; x < x1; x += 2) {
+          const i = (y * W + x) * 4;
+          const Y = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+          s += Y; s2 += Y * Y; cnt++;
+        }
+      }
+      const mean = cnt ? s / cnt : 0;
+      const sd = cnt ? Math.sqrt(Math.max(0, s2 / cnt - mean * mean)) : 0;
+      let dark = 0;
+      if (mean > 0) {
+        for (let y = y0; y < y1; y += 2) {
+          for (let x = x0; x < x1; x += 2) {
+            const i = (y * W + x) * 4;
+            const Y = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+            if (Y < mean * 0.68) dark++;
+          }
+        }
+      }
+      const darkFrac = cnt ? dark / cnt : 0;
+      if (sd > 13 && darkFrac > 0.015) {
+        face = { found: true, cx: best.cx, cy: best.cy, w: best.w, h: best.h };
+      }
+    }
+
+    this.metrics = {
+      light: { mean: env.mean, blown: env.blown, score: lightScore(env.mean, env.blown) },
+      yaw: null,
+      face,
+      at: now(),
+    };
+  }
+  read(dt) {
+    if (!this.metrics) {
+      return { light: { mean: 0, score: 0 }, yaw: null, face: { found: false, cx: 0.5, cy: 0.5, w: 0, h: 0 }, dt };
+    }
+    this.metrics.dt = dt;
+    return this.metrics;
+  }
+}
+
+/* =============================================================
+   Сценарий: навёлся → повернул голову → щёлк
+   ============================================================= */
+/* =============================================================
+   Сценарий: прямо → вправо → влево, на каждом кадре щелчок
+   ============================================================= */
+const STAGES = [
+  { status: 'Смотрите прямо', hint: 'Держите лицо в овале' },
+  { status: 'Поверните голову вправо', hint: 'Медленно, градусов на 25–30' },
+  { status: 'Поверните голову влево', hint: 'Теперь в другую сторону' },
+];
+
+const app = {
+  phase: 'idle',        // idle | starting | live | done
+  stage: 0,             // 0 — прямо, 1 — вправо, 2 — влево
+  shots: 0,
+  stable: 0,
+  turnT: 0,
+  stageYaw: 0,
+  hasBase: false,
+  baseCx: 0.5,
+  smoothCx: null,
+  lostT: 0,
+  oval: { rx: 0.19, ry: 0.33 },
+  stream: null,
+  engine: null,
+  raf: 0,
+  lastTs: 0,
+};
+
+function syncRing() {
+  const W = dom.frame.clientWidth, H = dom.frame.clientHeight;
+  if (!W || !H) return;
+  const rx = 0.245 * H, ry = 0.33 * H;
+  app.oval = { rx: rx / W, ry: ry / H };
+  dom.ring.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+  dom.oval.setAttribute('cx', W / 2);
+  dom.oval.setAttribute('cy', H / 2);
+  dom.oval.setAttribute('rx', rx);
+  dom.oval.setAttribute('ry', ry);
+}
+window.addEventListener('resize', syncRing);
+if (window.ResizeObserver) new ResizeObserver(() => syncRing()).observe(dom.frame);
+
+function setStatus(text, tone) {
+  dom.status.textContent = text;
+  dom.status.classList.toggle('is-ok', tone === 'ok');
+  dom.status.classList.toggle('is-bad', tone === 'bad');
+}
+
+function setRing(state) {
+  dom.ring.classList.toggle('is-near', state === 'near');
+  dom.ring.classList.toggle('is-locked', state === 'locked');
+}
+
+function flash() {
+  dom.flash.classList.remove('is-on');
+  void dom.flash.offsetWidth;
+  dom.flash.classList.add('is-on');
+}
+
+/* ---------- камера ---------- */
+function stopCamera() {
+  if (app.stream) {
+    app.stream.getTracks().forEach((t) => t.stop());
+    app.stream = null;
+  }
+  dom.video.srcObject = null;
+  dom.frame.classList.remove('is-live');
+}
+
+function cameraErrorText(err) {
+  const n = err && err.name;
+  const isFile = location.protocol === 'file:';
+  const isPhone = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  if (isFile && isPhone && n !== 'NotReadableError')
+    return 'Мобильный браузер не даёт камеру странице-файлу. Откройте её по HTTPS-ссылке — тогда камера заработает.';
+  if (n === 'NotAllowedError') return 'Доступ к камере запрещён. Разрешите камеру и нажмите «Попробовать снова».';
+  if (n === 'NotFoundError') return 'Камера не найдена.';
+  if (n === 'NotReadableError') return 'Камера занята другим приложением.';
+  return 'Не удалось включить камеру.';
+}
+
+function fail(err) {
+  app.phase = 'idle';
+  setStatus('Камера недоступна', 'bad');
+  dom.hint.textContent = cameraErrorText(err);
+  dom.main.textContent = 'Попробовать снова';
+  dom.main.classList.remove('is-hidden');
+  dom.main.disabled = false;
+}
+
+/* ---------- запуск ---------- */
+async function start() {
+  if (app.phase === 'starting' || app.phase === 'live') return;
+  app.phase = 'starting';
+  Sound.init();
+  setStatus('Включаю камеру…');
+  dom.main.disabled = true;
+  dom.main.classList.add('is-hidden');
+  dom.frame.classList.remove('is-done');
+  setRing('search');
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    fail({ name: 'NotAllowedError' });
+    return;
+  }
+  try {
+    app.stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false,
+    });
+  } catch (e) { fail(e); return; }
+
+  dom.video.srcObject = app.stream;
+  try { await dom.video.play(); } catch (e) { /* автоплей */ }
+  await new Promise((res) => {
+    if (dom.video.videoWidth) return res();
+    dom.video.addEventListener('loadedmetadata', res, { once: true });
+    setTimeout(res, 1500);
+  });
+
+  const w = dom.video.videoWidth || 4, h = dom.video.videoHeight || 3;
+  dom.frame.style.aspectRatio = w + ' / ' + h;
+  dom.frame.classList.add('is-live');
+  syncRing();
+
+  app.engine = new HeuristicEngine(dom.video);
+  app.engine.start();
+  app.phase = 'live';
+  app.stage = 0; app.shots = 0; app.hasBase = false; app.smoothCx = null;
+  app.stable = 0; app.turnT = 0; app.stageYaw = 0; app.lostT = 0; app.baseCx = 0.5;
+  paintShots();
+  dom.main.disabled = false;
+  setStatus(STAGES[0].status);
+  dom.hint.textContent = STAGES[0].hint;
+  upgrade();
+  if (!app.raf) app.raf = requestAnimationFrame(tick);
+}
+
+let upgradeTried = false;
+async function upgrade() {
+  if (upgradeTried || (app.engine && app.engine.name === 'landmarks')) return;
+  if (upgradeTried && !window.faceapi) return;
+  upgradeTried = true;
+  const eng = new LandmarkEngine(dom.video);
+  try {
+    await eng.init();
+    if (app.phase !== 'live') { eng.stop(); return; }
+    if (app.engine) app.engine.stop();
+    app.engine = eng;
+  } catch (e) { /* остаёмся на резервном */ }
+}
+
+/* ---------- цикл ---------- */
+function tick(ts) {
+  app.raf = requestAnimationFrame(tick);
+  const dt = Math.min(0.05, (ts - (app.lastTs || ts)) / 1000);
+  app.lastTs = ts;
+  if (app.phase !== 'live' || !app.engine) return;
+  const m = app.engine.read(dt);
+  update(m, dt || 0.016);
+}
+
+function update(m, dt) {
+  const f = (m && m.face) || { found: false };
+
+  if (!f.found) {
+    app.lostT += dt;
+    app.stable = Math.max(0, app.stable - dt * 2);
+    if (app.lostT > 1.2) {
+      setRing('search');
+      const dark = m && m.light && m.light.score < 0.35;
+      setStatus(dark ? 'Мало света' : 'Не вижу лица');
+    }
+    return;
+  }
+  app.lostT = 0;
+
+  // сглаживаем положение лица — иначе резервный режим дёргается от шума
+  app.smoothCx = app.smoothCx == null ? f.cx : app.smoothCx + (f.cx - app.smoothCx) * 0.25;
+
+  const r = app.oval;
+  const oval = 1 - Math.hypot((f.cx - 0.5) / r.rx, (f.cy - 0.5) / r.ry);
+  const inside = oval > 0.02;
+  const close = f.w > 0.12;
+
+  // опорное положение лица — для резервного режима без угла поворота
+  if (!app.hasBase && inside && close) {
+    app.baseCx = app.smoothCx;
+    app.hasBase = true;
+  }
+
+  setRing(inside && close ? 'locked' : 'near');
+
+  const yaw = currentYaw(m, f);
+
+  /* --- кадр 1: смотрим прямо --- */
+  if (app.stage === 0) {
+    const frontal = Math.abs(yaw) < 0.09;
+    if (inside && close && frontal) app.stable += dt;
+    else app.stable = Math.max(0, app.stable - dt * 2);
+
+    if (app.stable > 0.5) { shoot(); return; }
+    setStatus(!inside ? 'Поставьте лицо в овал'
+      : !close ? 'Подойдите ближе'
+      : !frontal ? 'Голова повёрнута — смотрите прямо'
+      : 'Смотрите прямо');
+    return;
+  }
+
+  /* --- кадры 2 и 3: поворот вправо и влево --- */
+  const want = app.stage === 1 ? 1 : -1;
+  if (yaw * want > 0.10) app.turnT += dt;
+  else app.turnT = Math.max(0, app.turnT - dt * 1.6);
+
+  if (app.turnT > 0.2) { shoot(yaw); return; }
+
+  // предупреждаем, только если человек поворачивает не туда (а не «ещё не повернул»)
+  const wrong = Math.sign(yaw) === -want
+    && Math.abs(yaw) > 0.15
+    && (Math.abs(yaw) - Math.abs(app.stageYaw) > 0.08 || Math.sign(app.stageYaw) !== -want);
+  if (wrong) setStatus('В другую сторону', 'bad');
+  else setStatus(STAGES[app.stage].status, 'ok');
+}
+
+/** Угол поворота: у точного движка — из ключевых точек, у резервного — по сдвигу лица */
+function currentYaw(m, f) {
+  if (m.yaw != null) return m.yaw;
+  return -((app.smoothCx == null ? f.cx : app.smoothCx) - app.baseCx) / 0.12;
+}
+
+function shoot(yaw) {
+  Sound.shutter();
+  flash();
+  app.shots += 1;
+  paintShots();
+
+  if (app.stage >= 2) { finish(); return; }
+  app.stage += 1;
+  app.stable = 0;
+  app.turnT = 0;
+  app.stageYaw = yaw || 0;
+  setStatus(STAGES[app.stage].status, 'ok');
+  dom.hint.textContent = STAGES[app.stage].hint;
+}
+
+function paintShots() {
+  dom.shots.forEach((el, i) => el.classList.toggle('is-on', i < app.shots));
+}
+
+function finish() {
+  app.phase = 'done';
+  const c = dom.shot, v = dom.video;
+  if (v.videoWidth) {
+    c.width = v.videoWidth; c.height = v.videoHeight;
+    c.getContext('2d').drawImage(v, 0, 0);
+  }
+  stopCamera();
+  dom.frame.classList.add('is-done');
+
+  setStatus('Готово', 'ok');
+  dom.hint.textContent = 'Три кадра — как на настоящей проверке';
+  dom.main.textContent = 'Ещё раз';
+  dom.main.classList.remove('is-hidden');
+  dom.main.disabled = false;
+}
+
+/* ---------- события ---------- */
+dom.main.addEventListener('click', () => {
+  if (app.phase === 'done') {
+    dom.frame.classList.remove('is-done');
+    dom.shot.width = 0; dom.shot.height = 0;
+    setRing('search');
+    start();
+    return;
+  }
+  start();
+});
+
+window.addEventListener('pagehide', () => {
+  if (app.engine && app.engine.stop) app.engine.stop();
+  stopCamera();
+});
+
+/* ---------- инициализация ---------- */
+syncRing();
+setRing('search');
+
+})();
+</script>
+</body>
+</html>
